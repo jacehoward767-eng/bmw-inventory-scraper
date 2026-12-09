@@ -8,11 +8,11 @@ Pulls full inventory from BMW of Des Moines and records:
 - Photo count and a "Needs Photos?" flag (< 20 images = needs shooting)
 - Excludes "In Transit" and "In Production" units (via API and DOM inspection)
 - Condition mapped to "New", "Used", "Certified", or "Retired Service Loaner"
-- A "Changes" sheet comparing today vs the most recent previous report
+- A "Changes" sheet comparing today vs the most recent healthy previous report
 - Outputs 'inventory.json' for iPhone / Siri / Apple Shortcuts integration
 
 Requirements:
-    pip install requests pandas xlsxwriter openpyxl selenium webdriver-manager python-dateutil cloudscraper brotli
+    pip install requests pandas xlsxwriter openpyxl selenium webdriver-manager python-dateutil
 
 Run:
     python maps.py
@@ -40,9 +40,11 @@ API_URL          = f"{BASE_URL}/api/widget/ws-inv-data/getInventory"
 DEALER_SITE_ID   = "bmwofdesmoines"
 OUTPUT_FOLDER    = "BMW_Inventory_Reports"
 JSON_OUTPUT      = "inventory.json"
-PAGE_LOAD_WAIT   = 14     # extended wait time for slow-loading view badges
-REQUEST_DELAY    = 1.5    # seconds between vehicle page loads (base)
+PAGE_LOAD_WAIT   = 18     # extended wait time for slow-loading view badges
+REQUEST_DELAY    = 2.5    # seconds between vehicle page loads (base)
 PHOTO_THRESHOLD  = 20     # vehicles with fewer photos than this need shooting
+RECYCLE_EVERY    = 40     # restart Chrome every N vehicles to keep cookies/RAM fresh
+MAX_VDP_RETRIES  = 3      # retries per vehicle if blocked or views fail to load
 
 PROXY = None
 
@@ -53,14 +55,14 @@ SUV_PREFIXES = ["X1", "X2", "X3", "X4", "X5", "X6", "X7", "XM", "IX"]
 def jitter_delay(base: float = REQUEST_DELAY):
     """Sleep for base seconds ± up to 40% to avoid rhythmic bot signatures."""
     spread = base * 0.4
-    time.sleep(base + random.uniform(-spread, spread))
+    time.sleep(max(0.5, base + random.uniform(-spread, spread)))
 
 
 def clean_num(val) -> int | None:
     """Helper to extract a pure integer from strings like '$99,980' or '3,930 miles'."""
     if val is None:
         return None
-    cleaned = re.sub(r'[^\d.]', '', str(val))
+    cleaned = re.sub(r"[^\d.]", "", str(val))
     try:
         n = int(float(cleaned))
         return n if n > 0 else None
@@ -69,20 +71,16 @@ def clean_num(val) -> int | None:
 
 
 def build_driver() -> webdriver.Chrome:
-    """Builds a headless Chrome instance configured to bypass Akamai bot detection."""
+    """Builds a headless Chrome instance with a clean fingerprint and timeouts."""
     opts = Options()
     opts.add_argument("--headless=new")
     opts.add_argument("--no-sandbox")
     opts.add_argument("--disable-dev-shm-usage")
     opts.add_argument("--disable-gpu")
     opts.add_argument("--disable-extensions")
-    opts.add_argument("--remote-debugging-port=9222")
     opts.add_argument("--window-size=1920,1080")
     opts.add_argument("--disable-blink-features=AutomationControlled")
-    opts.add_argument(
-        "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36"
-    )
+    opts.page_load_strategy = "eager"  # Don't hang on slow third-party ad/chat scripts
     opts.add_experimental_option("excludeSwitches", ["enable-automation"])
     opts.add_experimental_option("useAutomationExtension", False)
 
@@ -91,7 +89,14 @@ def build_driver() -> webdriver.Chrome:
 
     service = Service(ChromeDriverManager().install())
     driver  = webdriver.Chrome(service=service, options=opts)
-    
+    driver.set_page_load_timeout(30)
+    driver.set_script_timeout(20)
+
+    # Match the real Chrome version instead of hardcoding an outdated UA
+    real_ua = driver.execute_script("return navigator.userAgent;")
+    clean_ua = real_ua.replace("HeadlessChrome", "Chrome")
+    driver.execute_cdp_cmd("Network.setUserAgentOverride", {"userAgent": clean_ua})
+
     driver.execute_cdp_cmd(
         "Page.addScriptToEvaluateOnNewDocument",
         {"source": """
@@ -102,6 +107,44 @@ def build_driver() -> webdriver.Chrome:
         """},
     )
     return driver
+
+
+def restart_driver(driver: webdriver.Chrome | None, warm_up: bool = True) -> webdriver.Chrome:
+    """Cleanly closes the current Chrome session and starts a fresh warmed-up session."""
+    if driver is not None:
+        try:
+            driver.quit()
+        except Exception:
+            pass
+
+    time.sleep(random.uniform(4.0, 7.0))
+    new_driver = build_driver()
+    if warm_up:
+        try:
+            new_driver.get(f"{BASE_URL}/new-inventory/")
+            time.sleep(5)
+        except Exception:
+            pass
+    return new_driver
+
+
+def is_blocked_page(driver: webdriver.Chrome) -> bool:
+    """Detects Akamai Access Denied, bot challenges, or empty/failed pages."""
+    try:
+        title = (driver.title or "").lower()
+        src = driver.page_source or ""
+        src_lower = src.lower()
+        if (
+            "access denied" in title
+            or "access denied" in src_lower[:2000]
+            or "edgesuite.net" in src_lower
+            or ("reference #" in src_lower and len(src) < 15000)
+            or len(src) < 3000
+        ):
+            return True
+    except Exception:
+        return True
+    return False
 
 
 def is_transit_or_production_payload(car: dict) -> bool:
@@ -129,7 +172,6 @@ def determine_condition(car: dict, source_category: str) -> str:
     if source_category == "auto-rsl":
         return "Retired Service Loaner"
 
-    # Check Certified status
     is_cert = str(car.get("certified", "")).lower() in ["true", "1", "yes"]
     if not is_cert:
         for attr in car.get("attributes", []):
@@ -163,7 +205,6 @@ def fetch_inventory(driver: webdriver.Chrome) -> list:
     warm_url = f"{BASE_URL}/new-inventory/"
     print(f"  Warming up browser on {warm_url} ...")
     driver.get(warm_url)
-    
     time.sleep(6)
 
     full_inventory = []
@@ -171,9 +212,9 @@ def fetch_inventory(driver: webdriver.Chrome) -> list:
     skipped_transit_count = 0
 
     endpoints = [
-        {"alias": "INVENTORY_LISTING_DEFAULT_AUTO_NEW",  "config_id": "auto-new"},
-        {"alias": "INVENTORY_LISTING_DEFAULT_AUTO_USED", "config_id": "auto-used"},
-        {"alias": "SITEBUILDER_RETIRED_SERVICE_LOANERS_1", "config_id": "auto-rsl"},
+        {"alias": "INVENTORY_LISTING_DEFAULT_AUTO_NEW",     "config_id": "auto-new"},
+        {"alias": "INVENTORY_LISTING_DEFAULT_AUTO_USED",    "config_id": "auto-used"},
+        {"alias": "SITEBUILDER_RETIRED_SERVICE_LOANERS_1",  "config_id": "auto-rsl"},
     ]
 
     fetch_script = """
@@ -213,13 +254,13 @@ def fetch_inventory(driver: webdriver.Chrome) -> list:
         while True:
             print(f"    -> Pulling offset {offset}...", end=" ", flush=True)
             payload = {
-                "siteId":               DEALER_SITE_ID,
-                "locale":               "en_US",
-                "pageAlias":            ep["alias"],
-                "widgetName":           "ws-inv-data",
-                "inventoryParameters":  {
-                    "start": str(offset),
-                    "firstRecord": str(offset)
+                "siteId":              DEALER_SITE_ID,
+                "locale":              "en_US",
+                "pageAlias":           ep["alias"],
+                "widgetName":          "ws-inv-data",
+                "inventoryParameters": {
+                    "start":       str(offset),
+                    "firstRecord": str(offset),
                 },
                 "preferences": {
                     "pageSize":          str(page_size),
@@ -286,10 +327,11 @@ def fetch_inventory(driver: webdriver.Chrome) -> list:
 
 # ─── SELENIUM / VIEW COUNT, PRICE, & PAGE-LEVEL TRANSIT CHECK ─────────────────
 
-def get_page_metrics(driver: webdriver.Chrome, url: str) -> tuple[str, str, bool]:
+def get_page_metrics(driver: webdriver.Chrome, url: str) -> tuple[str, str, bool, str]:
     """
     Visits the live vehicle detail page (VDP) and returns:
-    (views, price, is_in_transit)
+    (views, price, is_in_transit, status)
+    where status is 'ok', 'blocked', or 'error'.
     """
     views = "N/A"
     price = "Call"
@@ -298,33 +340,37 @@ def get_page_metrics(driver: webdriver.Chrome, url: str) -> tuple[str, str, bool
     try:
         driver.get(url)
 
-        # 1. Wait for page readiness
+        # 1. Wait for DOM readiness
         try:
-            WebDriverWait(driver, 10).until(
-                lambda d: d.execute_script("return document.readyState === 'complete'")
+            WebDriverWait(driver, 12).until(
+                lambda d: d.execute_script("return document.readyState in ['interactive', 'complete']")
             )
         except Exception:
             pass
 
-        # 2. Check In-Transit / PreOrder Markers
+        # 2. Check for Akamai block or empty page immediately
+        if is_blocked_page(driver):
+            return "N/A", "Call", False, "blocked"
+
+        # 3. Check In-Transit / PreOrder Markers
         try:
             dl_status = driver.execute_script("""
                 const v = window.DDC?.dataLayer?.vehicles?.[0];
                 return (v?.status || '') + ' ' + (v?.inventoryStatus || '');
             """)
             if any(term in str(dl_status).lower() for term in ["transit", "production", "preorder"]):
-                return "N/A", "Call", True
+                return "N/A", "Call", True, "ok"
         except Exception:
             pass
 
         try:
             badges = driver.find_elements(By.CSS_SELECTOR, ".in-transit, [class*='transit'], [title*='In Transit']")
             if badges:
-                return "N/A", "Call", True
+                return "N/A", "Call", True, "ok"
         except Exception:
             pass
 
-        # 3. Dynamic polling loop for late-loading view counts
+        # 4. Dynamic polling loop for late-loading view counts
         view_selectors = [
             ".vdp-analytics-badge",
             "[class*='shopper-activity']",
@@ -332,18 +378,18 @@ def get_page_metrics(driver: webdriver.Chrome, url: str) -> tuple[str, str, bool
             "[class*='view-count']",
             "[data-views]",
             ".additional-details li",
-            ".highlight-badge"
+            ".highlight-badge",
         ]
 
         poll_start = time.time()
         max_poll = PAGE_LOAD_WAIT
 
         while time.time() - poll_start < max_poll:
-            # Check tracking objects
+            # Check JS tracking objects
             try:
                 js_views = driver.execute_script("""
-                    return window.DDC?.trackingData?.recentViews?.total || 
-                           window.DDC?.trackingData?.viewCount || 
+                    return window.DDC?.trackingData?.recentViews?.total ||
+                           window.DDC?.trackingData?.viewCount ||
                            window.digitalData?.page?.pageInfo?.analyticsViews;
                 """)
                 if js_views and str(js_views).isdigit():
@@ -359,7 +405,7 @@ def get_page_metrics(driver: webdriver.Chrome, url: str) -> tuple[str, str, bool
                     for el in elements:
                         txt = el.text or el.get_attribute("data-views") or ""
                         if "view" in txt.lower() or el.get_attribute("data-views"):
-                            num = re.search(r'\d+', txt)
+                            num = re.search(r"\d+", txt)
                             if num and int(num.group(0)) > 0:
                                 views = num.group(0)
                                 break
@@ -376,8 +422,8 @@ def get_page_metrics(driver: webdriver.Chrome, url: str) -> tuple[str, str, bool
         source = driver.page_source
 
         # Secondary transit check from raw HTML
-        if 'PreOrder' in source or re.search(r'"status"\s*:\s*"In Transit"', source, re.IGNORECASE):
-            return "N/A", "Call", True
+        if "PreOrder" in source or re.search(r'"status"\s*:\s*"In Transit"', source, re.IGNORECASE):
+            return "N/A", "Call", True, "ok"
 
         # Regex fallback across page source
         if views == "N/A":
@@ -397,7 +443,7 @@ def get_page_metrics(driver: webdriver.Chrome, url: str) -> tuple[str, str, bool
         if views == "N/A" and ("vehicleViews_minimumViews" in source or "#vehicle-title1-app-root" in source):
             views = "< 5"
 
-        # 4. Extract Live Price
+        # 5. Extract Live Price
         try:
             dl_price = driver.execute_script("""
                 const v = window.DDC?.dataLayer?.vehicles?.[0];
@@ -419,7 +465,7 @@ def get_page_metrics(driver: webdriver.Chrome, url: str) -> tuple[str, str, bool
                 ".internetPrice .value",
                 ".retailValue .value",
                 ".price-value",
-                "[data-price]"
+                "[data-price]",
             ]
             for sel in css_selectors:
                 try:
@@ -456,7 +502,7 @@ def get_page_metrics(driver: webdriver.Chrome, url: str) -> tuple[str, str, bool
                 r'"salePrice"\s*:\s*["\']?\$?([\d,]+)',
                 r'"price"\s*:\s*["\']?\$?([\d,]+)',
                 r'"retailValue"\s*:\s*["\']?\$?([\d,]+)',
-                r'"msrp"\s*:\s*["\']?\$?([\d,]+)'
+                r'"msrp"\s*:\s*["\']?\$?([\d,]+)',
             ]:
                 pm = re.search(pat, source, re.IGNORECASE)
                 if pm:
@@ -465,13 +511,43 @@ def get_page_metrics(driver: webdriver.Chrome, url: str) -> tuple[str, str, bool
                         price = f"${n:,}"
                         break
 
-    except Exception as e:
-        print(f"[driver error: {e}]", end=" ")
+        # If both views and price failed AND DDC didn't initialize, treat as a soft block/error so we retry
+        if views == "N/A" and price == "Call" and "window.DDC" not in source:
+            return "N/A", "Call", False, "blocked"
 
-    return views, price, is_in_transit
+        return views, price, is_in_transit, "ok"
+
+    except Exception as e:
+        print(f"[driver error: {str(e).splitlines()[0]}]", end=" ")
+        return "N/A", "Call", False, "error"
 
 
 # ─── DATA HELPERS ─────────────────────────────────────────────────────────────
+
+def get_api_price(car: dict) -> str:
+    """Extracts price from the DDC API payload as a reliable fallback."""
+    pricing = car.get("pricing") or {}
+    candidates = [
+        car.get("internetPrice"),
+        car.get("askingPrice"),
+        car.get("salePrice"),
+        car.get("retailValue"),
+        car.get("msrp"),
+        pricing.get("finalPrice") if isinstance(pricing, dict) else None,
+        pricing.get("retailPrice") if isinstance(pricing, dict) else None,
+        pricing.get("msrp") if isinstance(pricing, dict) else None,
+    ]
+    if isinstance(pricing, dict) and isinstance(pricing.get("dprice"), list):
+        for item in pricing["dprice"]:
+            if isinstance(item, dict) and item.get("value"):
+                candidates.append(item["value"])
+
+    for val in candidates:
+        n = clean_num(val)
+        if n and n > 5000:
+            return f"${n:,}"
+    return "Call"
+
 
 def get_attr(car: dict, name: str, fallback: str = "N/A") -> str:
     for attr in car.get("attributes", []):
@@ -534,11 +610,17 @@ def calculate_days_on_lot(car: dict) -> str:
 
 # ─── PROCESSING ───────────────────────────────────────────────────────────────
 
-def process_data(inventory_list: list, driver: webdriver.Chrome) -> list:
+def process_data(inventory_list: list, driver: webdriver.Chrome) -> tuple[list, webdriver.Chrome]:
     results = []
     total   = len(inventory_list)
+    consecutive_failures = 0
 
     for i, car in enumerate(inventory_list):
+        # Periodically recycle Chrome to keep RAM & Akamai cookies healthy
+        if i > 0 and i % RECYCLE_EVERY == 0:
+            print(f"\n  [Maintenance] Recycling browser session at vehicle {i}/{total}...")
+            driver = restart_driver(driver)
+
         year  = str(car.get("year",  "")).strip()
         make  = str(car.get("make",  "BMW")).strip()
         model = str(car.get("model", "")).strip()
@@ -554,12 +636,28 @@ def process_data(inventory_list: list, driver: webdriver.Chrome) -> list:
 
         print(f"[{i+1:>3}/{total}] {full_name} ...", end=" ", flush=True)
 
-        views, price, is_in_transit = get_page_metrics(driver, full_link)
+        views, price, is_in_transit, status = "N/A", "Call", False, "error"
+
+        for attempt in range(1, MAX_VDP_RETRIES + 1):
+            views, price, is_in_transit, status = get_page_metrics(driver, full_link)
+            if status == "ok":
+                consecutive_failures = 0
+                break
+
+            consecutive_failures += 1
+            wait_sec = min(10 * consecutive_failures, 45)
+            print(f"[{status} try {attempt}/{MAX_VDP_RETRIES}, cooling {wait_sec}s & restarting browser...]", end=" ", flush=True)
+            time.sleep(wait_sec)
+            driver = restart_driver(driver)
 
         if is_in_transit:
             print("SKIPPED: In Transit / In Production")
             jitter_delay(REQUEST_DELAY)
             continue
+
+        # Fallback to API price if live VDP returned "Call"
+        if price == "Call":
+            price = get_api_price(car)
 
         days_on_lot               = calculate_days_on_lot(car)
         photo_count, needs_photos = get_photo_info(car)
@@ -595,7 +693,7 @@ def process_data(inventory_list: list, driver: webdriver.Chrome) -> list:
 
         jitter_delay(REQUEST_DELAY)
 
-    return results
+    return results, driver
 
 
 def sort_results(results: list) -> list:
@@ -613,17 +711,33 @@ def sort_results(results: list) -> list:
 # ─── CHANGE DETECTION ─────────────────────────────────────────────────────────
 
 def load_previous_report() -> pd.DataFrame | None:
+    """
+    Loads the most recent healthy previous report.
+    Skips any prior report where >20% of Views (7D) are missing/N/A so a
+    throttled run never corrupts the Changes tab.
+    """
     pattern = os.path.join(OUTPUT_FOLDER, "BMW_Inventory_*.xlsx")
-    files   = sorted(glob.glob(pattern))
+    files   = sorted(glob.glob(pattern), reverse=True)
     if not files:
         return None
-    prev_path = files[-1]
-    print(f"  Previous report found: {os.path.basename(prev_path)}")
-    try:
-        return pd.read_excel(prev_path, sheet_name="Inventory", dtype=str)
-    except Exception as e:
-        print(f"  Could not load previous report: {e}")
-        return None
+
+    for prev_path in files:
+        try:
+            df = pd.read_excel(prev_path, sheet_name="Inventory", dtype=str)
+            if df.empty or "Views (7D)" not in df.columns:
+                continue
+            missing_views = df["Views (7D)"].isna() | df["Views (7D)"].isin(["N/A", "nan", ""])
+            missing_ratio = missing_views.mean()
+            if missing_ratio > 0.20:
+                print(f"  Skipping unhealthy previous report ({os.path.basename(prev_path)}: {missing_ratio:.0%} missing views)")
+                continue
+            print(f"  Previous report found: {os.path.basename(prev_path)}")
+            return df
+        except Exception as e:
+            print(f"  Could not load {os.path.basename(prev_path)}: {e}")
+            continue
+
+    return None
 
 
 def build_changes(today: list, prev_df: pd.DataFrame | None) -> dict:
@@ -698,8 +812,8 @@ def write_changes_sheet(wb, changes: dict, prev_df: pd.DataFrame | None):
     green_fmt  = wb.add_format({"border": 1, "valign": "vcenter", "bg_color": "#E2EFDA", "font_color": "#375623"})
     red_fmt    = wb.add_format({"border": 1, "valign": "vcenter", "bg_color": "#FFD7D7", "font_color": "#C00000"})
     gold_fmt   = wb.add_format({"border": 1, "valign": "vcenter", "bg_color": "#FFEB9C", "font_color": "#9C5700", "bold": True})
-    pos_fmt    = wb.add_format({"border": 1, "valign": "vcenter", "bg_color": "#E2EFDA", "font_color": "#375623", "num_format": '+#,##0;-#,##0'})
-    neg_fmt    = wb.add_format({"border": 1, "valign": "vcenter", "bg_color": "#FFD7D7", "font_color": "#C00000", "num_format": '+#,##0;-#,##0'})
+    pos_fmt    = wb.add_format({"border": 1, "valign": "vcenter", "bg_color": "#E2EFDA", "font_color": "#375623", "num_format": "+#,##0;-#,##0"})
+    neg_fmt    = wb.add_format({"border": 1, "valign": "vcenter", "bg_color": "#FFD7D7", "font_color": "#C00000", "num_format": "+#,##0;-#,##0"})
 
     ws.set_column(0, 0, 38)
     ws.set_column(1, 6, 16)
@@ -707,7 +821,7 @@ def write_changes_sheet(wb, changes: dict, prev_df: pd.DataFrame | None):
     row = 0
 
     if prev_df is None:
-        ws.merge_range(row, 0, row, 4, "No previous report found — changes will appear from tomorrow.", title_fmt)
+        ws.merge_range(row, 0, row, 4, "No previous healthy report found — changes will appear from tomorrow.", title_fmt)
         return
 
     def write_section(heading: str, df: pd.DataFrame, row_fmt_fn=None):
@@ -744,11 +858,11 @@ def write_changes_sheet(wb, changes: dict, prev_df: pd.DataFrame | None):
                 return cell_fmt
         return cell_fmt
 
-    write_section(f"🆕  New Arrivals  ({len(changes['new_arrivals'])} vehicles)",  changes["new_arrivals"],  new_fmt)
-    write_section(f"✅  Sold / Removed  ({len(changes['sold'])} vehicles)",         changes["sold"],          lambda col, val: red_fmt if col == "Vehicle" else cell_fmt)
-    write_section(f"📸  Photos Completed Since Last Run  ({len(changes['photos_done'])} vehicles)", changes["photos_done"], lambda col, val: gold_fmt if col == "Vehicle" else cell_fmt)
-    write_section(f"📈  Views Increased  ({len(changes['views_up'])} vehicles)",    changes["views_up"],      views_fmt)
-    write_section(f"📉  Views Decreased  ({len(changes['views_down'])} vehicles)",  changes["views_down"],    views_fmt)
+    write_section(f"🆕  New Arrivals  ({len(changes['new_arrivals'])} vehicles)",                 changes["new_arrivals"], new_fmt)
+    write_section(f"✅  Sold / Removed  ({len(changes['sold'])} vehicles)",                        changes["sold"],         lambda col, val: red_fmt if col == "Vehicle" else cell_fmt)
+    write_section(f"📸  Photos Completed Since Last Run  ({len(changes['photos_done'])} vehicles)", changes["photos_done"],  lambda col, val: gold_fmt if col == "Vehicle" else cell_fmt)
+    write_section(f"📈  Views Increased  ({len(changes['views_up'])} vehicles)",                   changes["views_up"],     views_fmt)
+    write_section(f"📉  Views Decreased  ({len(changes['views_down'])} vehicles)",                 changes["views_down"],   views_fmt)
 
 
 def export_to_excel(results: list, changes: dict, prev_df: pd.DataFrame | None) -> str:
@@ -764,12 +878,12 @@ def export_to_excel(results: list, changes: dict, prev_df: pd.DataFrame | None) 
         wb = writer.book
         ws = writer.sheets["Inventory"]
 
-        header_fmt = wb.add_format({"bold": True, "bg_color": "#1C6CC6", "font_color": "#FFFFFF", "border": 1, "align": "center", "valign": "vcenter"})
-        cell_fmt   = wb.add_format({"border": 1, "valign": "vcenter"})
-        link_fmt   = wb.add_format({"border": 1, "valign": "vcenter", "font_color": "#0563C1", "underline": True})
-        num_fmt    = wb.add_format({"border": 1, "valign": "vcenter", "num_format": "#,##0"})
-        needs_fmt  = wb.add_format({"border": 1, "valign": "vcenter", "bg_color": "#FFD7D7", "font_color": "#C00000", "bold": True})
-        ok_fmt     = wb.add_format({"border": 1, "valign": "vcenter", "bg_color": "#E2EFDA", "font_color": "#375623"})
+        header_fmt            = wb.add_format({"bold": True, "bg_color": "#1C6CC6", "font_color": "#FFFFFF", "border": 1, "align": "center", "valign": "vcenter"})
+        cell_fmt              = wb.add_format({"border": 1, "valign": "vcenter"})
+        link_fmt              = wb.add_format({"border": 1, "valign": "vcenter", "font_color": "#0563C1", "underline": True})
+        num_fmt               = wb.add_format({"border": 1, "valign": "vcenter", "num_format": "#,##0"})
+        needs_fmt             = wb.add_format({"border": 1, "valign": "vcenter", "bg_color": "#FFD7D7", "font_color": "#C00000", "bold": True})
+        ok_fmt                = wb.add_format({"border": 1, "valign": "vcenter", "bg_color": "#E2EFDA", "font_color": "#375623"})
         used_needs_photos_fmt = wb.add_format({"border": 1, "valign": "vcenter", "bg_color": "#FFEB9C", "font_color": "#9C5700", "bold": True})
 
         for col_num, col_name in enumerate(df.columns):
@@ -844,21 +958,21 @@ def export_to_json(results: list) -> str:
     for r in results:
         vin = str(r.get("VIN", "")).strip()
         clean_records.append({
-            "yr": str(r.get("Year", "")),
-            "make": str(r.get("Make", "")),
-            "model": str(r.get("Model", "")),
-            "trim": str(r.get("Trim", "")),
-            "cond": str(r.get("Condition", "")),
-            "color": str(r.get("Ext Color", "")),
-            "int": str(r.get("Int Color", "")),
-            "price": str(r.get("Price", "Call")),
-            "miles": str(r.get("Mileage", "N/A")),
-            "views": str(r.get("Views (7D)", "N/A")),
-            "photos": r.get("Photos", 0),
+            "yr":           str(r.get("Year", "")),
+            "make":         str(r.get("Make", "")),
+            "model":        str(r.get("Model", "")),
+            "trim":         str(r.get("Trim", "")),
+            "cond":         str(r.get("Condition", "")),
+            "color":        str(r.get("Ext Color", "")),
+            "int":          str(r.get("Int Color", "")),
+            "price":        str(r.get("Price", "Call")),
+            "miles":        str(r.get("Mileage", "N/A")),
+            "views":        str(r.get("Views (7D)", "N/A")),
+            "photos":       r.get("Photos", 0),
             "needs_photos": r.get("Needs Photos?", "No"),
-            "dol": str(r.get("Days on Lot", "N/A")),
-            "vin6": vin[-6:] if len(vin) >= 6 else vin,
-            "vin": vin
+            "dol":          str(r.get("Days on Lot", "N/A")),
+            "vin6":         vin[-6:] if len(vin) >= 6 else vin,
+            "vin":          vin,
         })
 
     with open(JSON_OUTPUT, "w", encoding="utf-8") as f:
@@ -876,12 +990,10 @@ def main():
     print(f"  Run time: {start_time.strftime('%Y-%m-%d %H:%M')}")
     print("=" * 60)
 
-    # 1. Initialize Headless Chrome
     print("\n[1/4] Launching headless browser...")
     driver = build_driver()
 
     try:
-        # 2. Fetch inventory via Chrome-driven API calls
         print("\n[2/4] Fetching inventory from dealer API...")
         inventory = fetch_inventory(driver)
 
@@ -891,16 +1003,17 @@ def main():
 
         print(f"\n  Total initial vehicles found: {len(inventory)}")
 
-        # 3. Scrape view counts and live rendered prices
         print("\n[3/4] Collecting views, live prices & verifying lot availability...")
-        results = process_data(inventory, driver)
+        results, driver = process_data(inventory, driver)
 
     finally:
-        driver.quit()
+        try:
+            driver.quit()
+        except Exception:
+            pass
 
     results = sort_results(results)
 
-    # 4. Compare to previous report
     print("\n[4/4] Comparing to previous report & saving...")
     prev_df = load_previous_report()
     changes = build_changes(results, prev_df)
@@ -912,15 +1025,17 @@ def main():
         print(f"  → {len(changes['views_up'])} vehicles views up, "
               f"{len(changes['views_down'])} views down")
     else:
-        print("  → No previous report found. Changes sheet will appear from tomorrow.")
+        print("  → No previous healthy report found. Changes sheet will appear from tomorrow.")
 
-    filepath = export_to_excel(results, changes, prev_df)
+    filepath  = export_to_excel(results, changes, prev_df)
     json_path = export_to_json(results)
 
     needs_photos_count = sum(1 for r in results if r["Needs Photos?"] == "Yes")
+    missing_views_count = sum(1 for r in results if r["Views (7D)"] == "N/A")
     print(f"\n  ✓ Excel Report saved: {filepath}")
     print(f"  ✓ Siri JSON saved: {json_path}")
     print(f"  ✓ {len(results)} physical on-lot vehicles recorded.")
+    print(f"  ✓ {len(results) - missing_views_count}/{len(results)} vehicles captured view data ({missing_views_count} N/A).")
     print(f"  ✓ {needs_photos_count} vehicles flagged as needing photos.")
 
     elapsed = datetime.now() - start_time
