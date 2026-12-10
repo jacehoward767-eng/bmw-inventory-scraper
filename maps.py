@@ -40,7 +40,7 @@ API_URL          = f"{BASE_URL}/api/widget/ws-inv-data/getInventory"
 DEALER_SITE_ID   = "bmwofdesmoines"
 OUTPUT_FOLDER    = "BMW_Inventory_Reports"
 JSON_OUTPUT      = "inventory.json"
-PAGE_LOAD_WAIT   = 18     # extended wait time for slow-loading view badges
+PAGE_LOAD_WAIT   = 20     # seconds to poll AFTER full page load for async view badge
 REQUEST_DELAY    = 2.5    # seconds between vehicle page loads (base)
 PHOTO_THRESHOLD  = 20     # vehicles with fewer photos than this need shooting
 RECYCLE_EVERY    = 40     # restart Chrome every N vehicles to keep cookies/RAM fresh
@@ -71,7 +71,7 @@ def clean_num(val) -> int | None:
 
 
 def build_driver() -> webdriver.Chrome:
-    """Builds a headless Chrome instance with a clean fingerprint and timeouts."""
+    """Builds a headless Chrome instance with a clean fingerprint and full page load."""
     opts = Options()
     opts.add_argument("--headless=new")
     opts.add_argument("--no-sandbox")
@@ -80,7 +80,6 @@ def build_driver() -> webdriver.Chrome:
     opts.add_argument("--disable-extensions")
     opts.add_argument("--window-size=1920,1080")
     opts.add_argument("--disable-blink-features=AutomationControlled")
-    opts.page_load_strategy = "eager"  # Don't hang on slow third-party ad/chat scripts
     opts.add_experimental_option("excludeSwitches", ["enable-automation"])
     opts.add_experimental_option("useAutomationExtension", False)
 
@@ -89,8 +88,8 @@ def build_driver() -> webdriver.Chrome:
 
     service = Service(ChromeDriverManager().install())
     driver  = webdriver.Chrome(service=service, options=opts)
-    driver.set_page_load_timeout(30)
-    driver.set_script_timeout(20)
+    driver.set_page_load_timeout(45)
+    driver.set_script_timeout(25)
 
     # Match the real Chrome version instead of hardcoding an outdated UA
     real_ua = driver.execute_script("return navigator.userAgent;")
@@ -340,10 +339,10 @@ def get_page_metrics(driver: webdriver.Chrome, url: str) -> tuple[str, str, bool
     try:
         driver.get(url)
 
-        # 1. Wait for DOM readiness
+        # 1. Wait for FULL page load before starting the view-badge timer
         try:
-            WebDriverWait(driver, 12).until(
-                lambda d: d.execute_script("return document.readyState in ['interactive', 'complete']")
+            WebDriverWait(driver, 20).until(
+                lambda d: d.execute_script("return document.readyState === 'complete'")
             )
         except Exception:
             pass
@@ -370,8 +369,16 @@ def get_page_metrics(driver: webdriver.Chrome, url: str) -> tuple[str, str, bool
         except Exception:
             pass
 
-        # 4. Dynamic polling loop for late-loading view counts
+        # Nudge scroll slightly to trigger any lazy/intersection-observer widgets
+        try:
+            driver.execute_script("window.scrollTo(0, 150);")
+        except Exception:
+            pass
+
+        # 4. Poll for the async view badge inside ws-vehicle-title & analytics selectors
         view_selectors = [
+            "#vehicle-title1-app-root .additional-details li",
+            "#vehicle-title1-app-root .highlight-badge",
             ".vdp-analytics-badge",
             "[class*='shopper-activity']",
             "[class*='vehicle-views']",
@@ -385,7 +392,7 @@ def get_page_metrics(driver: webdriver.Chrome, url: str) -> tuple[str, str, bool
         max_poll = PAGE_LOAD_WAIT
 
         while time.time() - poll_start < max_poll:
-            # Check JS tracking objects
+            # A) Check JS tracking objects
             try:
                 js_views = driver.execute_script("""
                     return window.DDC?.trackingData?.recentViews?.total ||
@@ -398,7 +405,20 @@ def get_page_metrics(driver: webdriver.Chrome, url: str) -> tuple[str, str, bool
             except Exception:
                 pass
 
-            # Check DOM elements
+            # B) Check rendered text of the vehicle-title widget directly
+            try:
+                title_text = driver.execute_script("""
+                    const el = document.querySelector('#vehicle-title1-app-root');
+                    return el ? el.innerText : '';
+                """) or ""
+                m = re.search(r"(\d+)\s+(?:people\s+have\s+viewed|views?)", title_text, re.IGNORECASE)
+                if m and int(m.group(1)) > 0:
+                    views = m.group(1)
+                    break
+            except Exception:
+                pass
+
+            # C) Check specific DOM badge selectors
             for css in view_selectors:
                 try:
                     elements = driver.find_elements(By.CSS_SELECTOR, css)
@@ -430,7 +450,7 @@ def get_page_metrics(driver: webdriver.Chrome, url: str) -> tuple[str, str, bool
             for pattern in [
                 r'"recentViews"\s*:\s*\{\s*"total"\s*:\s*(\d+)',
                 r'"viewCount"\s*:\s*(\d+)',
-                r'(\d+)\s+(?:people\s+)?(?:viewed?|views?)\s+(?:this\s+)?(?:vehicle\s+)?in\s+the\s+(?:past|last)\s+7\s+days',
+                r'(\d+)\s+(?:people\s+)?(?:have\s+)?(?:viewed?|views?)\s+(?:this\s+)?(?:vehicle\s+)?in\s+the\s+(?:past|last)\s+7\s+days',
                 r'(\d+)\s+views?\s+(?:in\s+)?(?:last|past)\s+7\s+days',
                 r'7[- ]day\s+views?[:\s]+(\d+)',
             ]:
@@ -439,7 +459,7 @@ def get_page_metrics(driver: webdriver.Chrome, url: str) -> tuple[str, str, bool
                     views = m.group(1)
                     break
 
-        # If page loaded normally but views were suppressed by DDC (< 5 threshold)
+        # Only mark "< 5" if the page fully loaded AND hydrated the title widget
         if views == "N/A" and ("vehicleViews_minimumViews" in source or "#vehicle-title1-app-root" in source):
             views = "< 5"
 
@@ -511,7 +531,6 @@ def get_page_metrics(driver: webdriver.Chrome, url: str) -> tuple[str, str, bool
                         price = f"${n:,}"
                         break
 
-        # If both views and price failed AND DDC didn't initialize, treat as a soft block/error so we retry
         if views == "N/A" and price == "Call" and "window.DDC" not in source:
             return "N/A", "Call", False, "blocked"
 
